@@ -3,6 +3,9 @@ name: Build Android ARM64
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - main
 
 permissions:
   contents: read
@@ -43,10 +46,13 @@ jobs:
             nasm \
             python3
 
-      - name: Setup Android NDK
-        uses: android-actions/setup-android@v3
+      # FIXED: v4 does not request the discontinued "tools" package.
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
 
-      - name: Install NDK
+      - name: Install Android NDK
         run: |
           sdkmanager "ndk;${NDK_VERSION}"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
@@ -58,6 +64,7 @@ jobs:
           echo "CC=$NDK_BIN/aarch64-linux-android${ANDROID_API}-clang" >> "$GITHUB_ENV"
           echo "CXX=$NDK_BIN/aarch64-linux-android${ANDROID_API}-clang++" >> "$GITHUB_ENV"
 
+      # Build Opus for Android ARM64.
       - name: Build libopus for Android
         run: |
           git clone --depth 1 --branch v1.5.2 \
@@ -97,6 +104,7 @@ jobs:
 
           echo "ANDROID_PREFIX=$PREFIX" >> "$GITHUB_ENV"
 
+      # Build Discord libdave for Android ARM64.
       - name: Clone and build libdave
         run: |
           git clone --depth 1 \
@@ -111,7 +119,6 @@ jobs:
 
           ./vcpkg/bootstrap-vcpkg.sh -disableMetrics
 
-          # Create an Android ARM64 vcpkg triplet.
           mkdir -p "$RUNNER_TEMP/vcpkg-triplets"
 
           cat > "$RUNNER_TEMP/vcpkg-triplets/arm64-android.cmake" <<EOF
@@ -129,17 +136,17 @@ jobs:
           export VCPKG_FORCE_SYSTEM_BINARIES=1
           export VCPKG_DISABLE_METRICS=1
 
-          # Build Discord's native DAVE library.
           make shared SSL=boringssl \
             VCPKG_TARGET_TRIPLET=arm64-android
 
           mkdir -p "$RUNNER_TEMP/dave-prefix/lib"
           mkdir -p "$RUNNER_TEMP/dave-prefix/include"
+          mkdir -p "$RUNNER_TEMP/dave-prefix/lib/pkgconfig"
 
           DAVE_SO="$(find build -type f -name 'libdave.so' | head -n 1)"
 
           if [ -z "$DAVE_SO" ]; then
-            echo "libdave.so was not generated"
+            echo "ERROR: libdave.so was not generated"
             find build -type f
             exit 1
           fi
@@ -147,7 +154,7 @@ jobs:
           cp "$DAVE_SO" "$RUNNER_TEMP/dave-prefix/lib/"
           cp includes/dave/dave.h "$RUNNER_TEMP/dave-prefix/include/"
 
-          cat > "$RUNNER_TEMP/dave-prefix/lib/pkgconfig-dave.pc" <<EOF
+          cat > "$RUNNER_TEMP/dave-prefix/lib/pkgconfig/dave.pc" <<EOF
           prefix=$RUNNER_TEMP/dave-prefix
           libdir=\${prefix}/lib
           includedir=\${prefix}/include
@@ -159,12 +166,9 @@ jobs:
           Cflags: -I\${includedir}
           EOF
 
-          mkdir -p "$RUNNER_TEMP/dave-prefix/lib/pkgconfig"
-          mv "$RUNNER_TEMP/dave-prefix/lib/pkgconfig-dave.pc" \
-             "$RUNNER_TEMP/dave-prefix/lib/pkgconfig/dave.pc"
-
           echo "DAVE_PREFIX=$RUNNER_TEMP/dave-prefix" >> "$GITHUB_ENV"
 
+      # Build Cadence with native voice support.
       - name: Build Cadence
         env:
           GOOS: android
@@ -188,6 +192,7 @@ jobs:
 
           chmod +x dist/cadence
 
+      # Package executable and native shared libraries.
       - name: Package Android native libraries
         run: |
           cp -a "$ANDROID_PREFIX"/lib/libopus.so* dist/lib/
@@ -206,10 +211,10 @@ jobs:
           Android ARM64 / Termux
 
           Run:
-
           chmod +x cadence
 
           export LD_LIBRARY_PATH="$PWD/lib:$LD_LIBRARY_PATH"
+
           export CADENCE_PASSWORD="your-password"
 
           ./cadence
