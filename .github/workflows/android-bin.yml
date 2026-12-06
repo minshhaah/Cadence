@@ -46,7 +46,6 @@ jobs:
             nasm \
             python3
 
-      # FIXED: v4 does not request the discontinued "tools" package.
       - name: Setup Android SDK
         uses: android-actions/setup-android@v4
         with:
@@ -119,16 +118,15 @@ jobs:
 
           ./vcpkg/bootstrap-vcpkg.sh -disableMetrics
 
+          # Tell vcpkg where its root directory is.
+          export VCPKG_ROOT="$PWD/vcpkg"
+
+          # Create an Android ARM64 overlay triplet.
           mkdir -p "$RUNNER_TEMP/vcpkg-triplets"
 
-          cat > "$RUNNER_TEMP/vcpkg-triplets/arm64-android.cmake" <<EOF
-          set(VCPKG_TARGET_ARCHITECTURE arm64)
-          set(VCPKG_CRT_LINKAGE dynamic)
-          set(VCPKG_LIBRARY_LINKAGE static)
-          set(VCPKG_CMAKE_SYSTEM_NAME Android)
-          set(VCPKG_CMAKE_SYSTEM_VERSION ${ANDROID_API})
-          set(VCPKG_CHAINLOAD_TOOLCHAIN_FILE "$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake")
-          set(VCPKG_CMAKE_CONFIGURE_OPTIONS -DANDROID_ABI=arm64-v8a)
+          cat > "$RUNNER_TEMP/vcpkg-triplets/arm64-android.cmake" <<'EOF'
+          include("$ENV{VCPKG_ROOT}/triplets/arm64-android.cmake")
+          set(VCPKG_CMAKE_SYSTEM_VERSION 24)
           EOF
 
           export VCPKG_OVERLAY_TRIPLETS="$RUNNER_TEMP/vcpkg-triplets"
@@ -136,9 +134,21 @@ jobs:
           export VCPKG_FORCE_SYSTEM_BINARIES=1
           export VCPKG_DISABLE_METRICS=1
 
-          make shared SSL=boringssl \
-            VCPKG_TARGET_TRIPLET=arm64-android
+          # Host dependencies must use the runner's Linux compiler.
+          # The Android compiler is selected by the vcpkg Android triplet.
+          unset CC
+          unset CXX
 
+          # Remove any old configuration before cross-compiling.
+          make cclean
+
+          # IMPORTANT:
+          # The libdave Makefile forwards EXTRA_FLAGS to CMake.
+          # Passing VCPKG_TARGET_TRIPLET directly to make is insufficient.
+          make shared SSL=boringssl \
+            EXTRA_FLAGS="-DVCPKG_TARGET_TRIPLET=arm64-android -DVCPKG_HOST_TRIPLET=x64-linux"
+
+          # Confirm the expected Android library was produced.
           mkdir -p "$RUNNER_TEMP/dave-prefix/lib"
           mkdir -p "$RUNNER_TEMP/dave-prefix/include"
           mkdir -p "$RUNNER_TEMP/dave-prefix/lib/pkgconfig"
