@@ -1,0 +1,234 @@
+
+name: Build Android ARM64
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Cadence for Android ARM64
+    runs-on: ubuntu-24.04
+
+    env:
+      ANDROID_API: 24
+      NDK_VERSION: 27.2.12479018
+      LIBDAVE_VERSION: v1.1.0
+
+    steps:
+      - name: Checkout Cadence
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            cmake \
+            ninja-build \
+            pkg-config \
+            curl \
+            git \
+            zip \
+            unzip \
+            perl \
+            nasm \
+            python3
+
+      - name: Setup Android NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install NDK
+        run: |
+          sdkmanager "ndk;${NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Configure Android toolchain
+        run: |
+          NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+
+          echo "CC=$NDK_BIN/aarch64-linux-android${ANDROID_API}-clang" >> "$GITHUB_ENV"
+          echo "CXX=$NDK_BIN/aarch64-linux-android${ANDROID_API}-clang++" >> "$GITHUB_ENV"
+
+      - name: Build libopus for Android
+        run: |
+          git clone --depth 1 --branch v1.5.2 \
+            https://github.com/xiph/opus.git \
+            "$RUNNER_TEMP/opus"
+
+          PREFIX="$RUNNER_TEMP/android-prefix"
+
+          cmake -S "$RUNNER_TEMP/opus" \
+            -B "$RUNNER_TEMP/opus-build" \
+            -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM="$ANDROID_API" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+            -DBUILD_SHARED_LIBS=ON \
+            -DOPUS_BUILD_TESTING=OFF \
+            -DOPUS_BUILD_PROGRAMS=OFF
+
+          cmake --build "$RUNNER_TEMP/opus-build" --parallel
+          cmake --install "$RUNNER_TEMP/opus-build"
+
+          mkdir -p "$PREFIX/lib/pkgconfig"
+
+          cat > "$PREFIX/lib/pkgconfig/opus.pc" <<EOF
+          prefix=$PREFIX
+          libdir=\${prefix}/lib
+          includedir=\${prefix}/include
+
+          Name: opus
+          Description: Opus audio codec
+          Version: 1.5.2
+          Libs: -L\${libdir} -lopus
+          Cflags: -I\${includedir}
+          EOF
+
+          echo "ANDROID_PREFIX=$PREFIX" >> "$GITHUB_ENV"
+
+      - name: Clone and build libdave
+        run: |
+          git clone --depth 1 \
+            --branch "${LIBDAVE_VERSION}/cpp" \
+            --recurse-submodules \
+            https://github.com/discord/libdave.git \
+            "$RUNNER_TEMP/libdave"
+
+          cd "$RUNNER_TEMP/libdave/cpp"
+
+          git submodule update --init --recursive
+
+          ./vcpkg/bootstrap-vcpkg.sh -disableMetrics
+
+          # Create an Android ARM64 vcpkg triplet.
+          mkdir -p "$RUNNER_TEMP/vcpkg-triplets"
+
+          cat > "$RUNNER_TEMP/vcpkg-triplets/arm64-android.cmake" <<EOF
+          set(VCPKG_TARGET_ARCHITECTURE arm64)
+          set(VCPKG_CRT_LINKAGE dynamic)
+          set(VCPKG_LIBRARY_LINKAGE static)
+          set(VCPKG_CMAKE_SYSTEM_NAME Android)
+          set(VCPKG_CMAKE_SYSTEM_VERSION ${ANDROID_API})
+          set(VCPKG_CHAINLOAD_TOOLCHAIN_FILE "$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake")
+          set(VCPKG_CMAKE_CONFIGURE_OPTIONS -DANDROID_ABI=arm64-v8a)
+          EOF
+
+          export VCPKG_OVERLAY_TRIPLETS="$RUNNER_TEMP/vcpkg-triplets"
+          export VCPKG_DEFAULT_TRIPLET=arm64-android
+          export VCPKG_FORCE_SYSTEM_BINARIES=1
+          export VCPKG_DISABLE_METRICS=1
+
+          # Build Discord's native DAVE library.
+          make shared SSL=boringssl \
+            VCPKG_TARGET_TRIPLET=arm64-android
+
+          mkdir -p "$RUNNER_TEMP/dave-prefix/lib"
+          mkdir -p "$RUNNER_TEMP/dave-prefix/include"
+
+          DAVE_SO="$(find build -type f -name 'libdave.so' | head -n 1)"
+
+          if [ -z "$DAVE_SO" ]; then
+            echo "libdave.so was not generated"
+            find build -type f
+            exit 1
+          fi
+
+          cp "$DAVE_SO" "$RUNNER_TEMP/dave-prefix/lib/"
+          cp includes/dave/dave.h "$RUNNER_TEMP/dave-prefix/include/"
+
+          cat > "$RUNNER_TEMP/dave-prefix/lib/pkgconfig-dave.pc" <<EOF
+          prefix=$RUNNER_TEMP/dave-prefix
+          libdir=\${prefix}/lib
+          includedir=\${prefix}/include
+
+          Name: dave
+          Description: Discord DAVE encryption
+          Version: ${LIBDAVE_VERSION}
+          Libs: -L\${libdir} -ldave
+          Cflags: -I\${includedir}
+          EOF
+
+          mkdir -p "$RUNNER_TEMP/dave-prefix/lib/pkgconfig"
+          mv "$RUNNER_TEMP/dave-prefix/lib/pkgconfig-dave.pc" \
+             "$RUNNER_TEMP/dave-prefix/lib/pkgconfig/dave.pc"
+
+          echo "DAVE_PREFIX=$RUNNER_TEMP/dave-prefix" >> "$GITHUB_ENV"
+
+      - name: Build Cadence
+        env:
+          GOOS: android
+          GOARCH: arm64
+          CGO_ENABLED: "1"
+          PKG_CONFIG_ALLOW_CROSS: "1"
+        run: |
+          export PKG_CONFIG_PATH="$ANDROID_PREFIX/lib/pkgconfig:$DAVE_PREFIX/lib/pkgconfig"
+
+          export CGO_CFLAGS="-I$ANDROID_PREFIX/include -I$DAVE_PREFIX/include"
+          export CGO_LDFLAGS="-L$ANDROID_PREFIX/lib -L$DAVE_PREFIX/lib"
+
+          mkdir -p dist/lib
+
+          go build \
+            -tags native,nolibopusfile \
+            -trimpath \
+            -ldflags="-s -w" \
+            -o dist/cadence \
+            ./cmd/cadence
+
+          chmod +x dist/cadence
+
+      - name: Package Android native libraries
+        run: |
+          cp -a "$ANDROID_PREFIX"/lib/libopus.so* dist/lib/
+          cp -a "$DAVE_PREFIX"/lib/libdave.so* dist/lib/
+
+          NDK_LIB="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"
+
+          if [ -f "$NDK_LIB" ]; then
+            cp "$NDK_LIB" dist/lib/
+          fi
+
+          cat > dist/README.txt <<'EOF'
+          Cadence - Android ARM64
+
+          Requirements:
+          Android ARM64 / Termux
+
+          Run:
+
+          chmod +x cadence
+
+          export LD_LIBRARY_PATH="$PWD/lib:$LD_LIBRARY_PATH"
+          export CADENCE_PASSWORD="your-password"
+
+          ./cadence
+          EOF
+
+          tar -czf cadence-android-arm64.tar.gz -C dist .
+
+      - name: Verify binary architecture
+        run: |
+          "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" \
+            -h dist/cadence
+
+      - name: Upload Android build
+        uses: actions/upload-artifact@v4
+        with:
+          name: cadence-android-arm64
+          path: cadence-android-arm64.tar.gz
+          if-no-files-found: error
+          retention-days: 30
