@@ -120,7 +120,7 @@ jobs:
           Description: Opus audio codec
           Version: ${OPUS_VERSION}
           Libs: -L\${libdir} -lopus
-          Cflags: -I\${includedir}
+          Cflags: -I\${includedir}/opus
           EOF
 
       # --------------------------------------------------
@@ -411,7 +411,7 @@ jobs:
 
           export PKG_CONFIG_PATH="$RUNNER_TEMP/android-prefix/lib/pkgconfig:$RUNNER_TEMP/dave-prefix/lib/pkgconfig"
 
-          export CGO_CFLAGS="-I$RUNNER_TEMP/android-prefix/include -I$RUNNER_TEMP/dave-prefix/include"
+          export CGO_CFLAGS="-I$RUNNER_TEMP/android-prefix/include/opus -I$RUNNER_TEMP/android-prefix/include -I$RUNNER_TEMP/dave-prefix/include"
 
           export CGO_LDFLAGS="-L$RUNNER_TEMP/android-prefix/lib -L$RUNNER_TEMP/dave-prefix/lib -L$NDK_SYSROOT_LIB"
 
