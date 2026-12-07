@@ -425,6 +425,48 @@ jobs:
 
           file cadence
 
+          # Android arm64 Bionic rejects executables whose TLS segment is
+          # aligned to less than 64 bytes.
+          python3 - <<'PY'
+          import struct
+          import sys
+
+          with open("cadence", "rb") as f:
+              data = f.read()
+
+          endian = "<" if data[5] == 1 else ">"
+          phoff, = struct.unpack_from(endian + "Q", data, 32)
+          phentsize, phnum = struct.unpack_from(endian + "HH", data, 54)
+
+          found = False
+          for i in range(phnum):
+              off = phoff + i * phentsize
+              p_type, _flags, p_offset, p_vaddr, _paddr, p_filesz, p_memsz, p_align = struct.unpack_from(
+                  endian + "IIQQQQQQ", data, off
+              )
+              if p_type == 7:
+                  found = True
+                  print(
+                      f"PT_TLS offset={p_offset:#x} vaddr={p_vaddr:#x} "
+                      f"filesz={p_filesz} memsz={p_memsz} align={p_align}"
+                  )
+                  if p_align < 64:
+                      sys.exit(
+                          f"ERROR: PT_TLS alignment {p_align} < 64 "
+                          "(required by arm64 Bionic)"
+                      )
+                  if p_vaddr % p_align:
+                      sys.exit(
+                          f"ERROR: PT_TLS vaddr {p_vaddr:#x} is not "
+                          f"aligned to {p_align}"
+                      )
+
+          if not found:
+              sys.exit("ERROR: executable has no PT_TLS segment")
+
+          print("TLS segment alignment OK")
+          PY
+
       # --------------------------------------------------
       # Package release
       # --------------------------------------------------
