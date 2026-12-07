@@ -23,6 +23,10 @@ jobs:
     runs-on: ubuntu-24.04
 
     steps:
+      # --------------------------------------------------
+      # Checkout and setup
+      # --------------------------------------------------
+
       - name: Checkout Cadence
         uses: actions/checkout@v4
 
@@ -38,13 +42,18 @@ jobs:
       - name: Install Android NDK
         shell: bash
         run: |
+          set -euxo pipefail
+
           sdkmanager "ndk;${NDK_VERSION}"
+
           echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
           echo "${ANDROID_HOME}/ndk/${NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_PATH"
 
       - name: Install build dependencies
         run: |
           sudo apt-get update
+
           sudo apt-get install -y \
             build-essential \
             cmake \
@@ -62,20 +71,22 @@ jobs:
             python3-pip
 
       # --------------------------------------------------
-      # Build Opus for Android ARM64
+      # Build Opus
       # --------------------------------------------------
 
-      - name: Build Opus
+      - name: Build Opus for Android ARM64
         shell: bash
         run: |
           set -euxo pipefail
 
-          git clone --depth 1 \
+          git clone \
+            --depth 1 \
             --branch "${OPUS_VERSION}" \
             https://github.com/xiph/opus.git \
             "$RUNNER_TEMP/opus"
 
           PREFIX="$RUNNER_TEMP/android-prefix"
+
           mkdir -p "$PREFIX"
 
           cmake -S "$RUNNER_TEMP/opus" \
@@ -90,9 +101,8 @@ jobs:
             -DOPUS_BUILD_PROGRAMS=OFF
 
           cmake --build "$RUNNER_TEMP/opus-build" --parallel
-          cmake --install "$RUNNER_TEMP/opus-build"
 
-          find "$PREFIX" -name 'libopus.so*' -print
+          cmake --install "$RUNNER_TEMP/opus-build"
 
           test -f "$PREFIX/lib/libopus.so"
 
@@ -112,7 +122,7 @@ jobs:
           EOF
 
       # --------------------------------------------------
-      # Build libdave dependencies and libdave
+      # Clone libdave WITH submodules
       # --------------------------------------------------
 
       - name: Clone libdave
@@ -120,10 +130,16 @@ jobs:
         run: |
           set -euxo pipefail
 
-          git clone --depth 1 \
+          git clone \
+            --depth 1 \
             --branch "${LIBDAVE_VERSION}/cpp" \
+            --recurse-submodules \
             https://github.com/discord/libdave.git \
             "$RUNNER_TEMP/libdave"
+
+      # --------------------------------------------------
+      # Bootstrap vcpkg
+      # --------------------------------------------------
 
       - name: Bootstrap vcpkg
         working-directory: ${{ runner.temp }}/libdave/cpp
@@ -131,7 +147,35 @@ jobs:
         run: |
           set -euxo pipefail
 
+          # Ensure all submodules are initialized.
+          git submodule sync --recursive
+          git submodule update --init --recursive
+
+          # Verify vcpkg exists.
+          if [[ ! -f vcpkg/bootstrap-vcpkg.sh ]]; then
+            echo "ERROR: vcpkg submodule is missing"
+
+            echo "Current directory:"
+            pwd
+
+            echo "Directory contents:"
+            ls -la
+
+            echo "vcpkg contents:"
+            ls -la vcpkg || true
+
+            exit 1
+          fi
+
+          chmod +x vcpkg/bootstrap-vcpkg.sh
+
           ./vcpkg/bootstrap-vcpkg.sh
+
+          test -f vcpkg/vcpkg
+
+      # --------------------------------------------------
+      # Configure Android cross-compilation
+      # --------------------------------------------------
 
       - name: Configure Android ARM64 toolchain
         working-directory: ${{ runner.temp }}/libdave/cpp
@@ -141,7 +185,7 @@ jobs:
 
           mkdir -p "$RUNNER_TEMP/vcpkg-triplets"
 
-          # Wrapper for the Android NDK toolchain.
+          # Android NDK chainload wrapper.
           cat > "$RUNNER_TEMP/android-chainload.cmake" <<'EOF'
           set(CMAKE_SYSTEM_NAME Android)
           set(CMAKE_SYSTEM_VERSION 24)
@@ -150,17 +194,20 @@ jobs:
           include("$ENV{ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake")
           EOF
 
-          # Custom vcpkg triplet.
+          # Custom vcpkg Android triplet.
           cat > "$RUNNER_TEMP/vcpkg-triplets/arm64-android.cmake" <<'EOF'
           set(VCPKG_TARGET_ARCHITECTURE arm64)
+
           set(VCPKG_CRT_LINKAGE dynamic)
           set(VCPKG_LIBRARY_LINKAGE static)
 
           set(VCPKG_CMAKE_SYSTEM_NAME Android)
           set(VCPKG_CMAKE_SYSTEM_VERSION 24)
 
-          set(VCPKG_CHAINLOAD_TOOLCHAIN_FILE
-              "$ENV{RUNNER_TEMP}/android-chainload.cmake")
+          set(
+            VCPKG_CHAINLOAD_TOOLCHAIN_FILE
+            "$ENV{RUNNER_TEMP}/android-chainload.cmake"
+          )
           EOF
 
           {
@@ -172,18 +219,22 @@ jobs:
             echo "VCPKG_DISABLE_METRICS=1"
           } >> "$GITHUB_ENV"
 
+      # --------------------------------------------------
+      # Build libdave
+      # --------------------------------------------------
+
       - name: Build libdave for Android ARM64
         working-directory: ${{ runner.temp }}/libdave/cpp
         shell: bash
         run: |
           set -euxo pipefail
 
-          # Do not let host compiler environment variables override
-          # the Android NDK compiler.
           unset CC CXX
 
-          # Remove old CMake configuration to avoid cached host compilers.
+          # Remove cached host compiler configuration.
           rm -rf build
+
+          echo "Configuring libdave for Android ARM64..."
 
           cmake -S . -B build \
             -DCMAKE_BUILD_TYPE=Release \
@@ -198,51 +249,66 @@ jobs:
             -DCMAKE_INSTALL_PREFIX="$PWD/build/install" \
             -DINSTALL_VCPKG_LICENSES=OFF
 
-          echo "Checking CMake Android target..."
+          echo "Checking CMake compiler configuration..."
+
           grep -E '^(CMAKE_SYSTEM_NAME|CMAKE_ANDROID_ARCH_ABI|CMAKE_CXX_COMPILER):' \
             build/CMakeCache.txt || true
 
-          # The NDK compiler is normally named clang++, not
-          # aarch64-linux-android-clang++. Check the Android target
-          # and NDK compiler location instead.
-          grep -q '^CMAKE_SYSTEM_NAME:.*Android' build/CMakeCache.txt
-          grep -q '^CMAKE_ANDROID_ARCH_ABI:.*arm64-v8a' build/CMakeCache.txt
-
-          CXX_COMPILER="$(grep '^CMAKE_CXX_COMPILER:' build/CMakeCache.txt | head -1 | cut -d= -f2-)"
-
-          if [[ "$CXX_COMPILER" != *"/android/sdk/ndk/"* ]] && \
-             [[ "$CXX_COMPILER" != *"/ndk/"* ]]; then
-            echo "ERROR: CMake is not using the Android NDK compiler: $CXX_COMPILER"
+          # Verify Android target.
+          if ! grep -q '^CMAKE_SYSTEM_NAME:.*Android' build/CMakeCache.txt; then
+            echo "ERROR: CMake system is not Android"
             exit 1
           fi
 
-          echo "Android compiler verified: $CXX_COMPILER"
+          if ! grep -q '^CMAKE_ANDROID_ARCH_ABI:.*arm64-v8a' build/CMakeCache.txt; then
+            echo "ERROR: CMake ABI is not arm64-v8a"
+            exit 1
+          fi
+
+          CXX_COMPILER="$(grep '^CMAKE_CXX_COMPILER:' build/CMakeCache.txt | head -1 | cut -d= -f2-)"
+
+          echo "Selected C++ compiler: $CXX_COMPILER"
+
+          if [[ "$CXX_COMPILER" != *"/ndk/"* ]]; then
+            echo "ERROR: Android NDK compiler was not selected"
+            exit 1
+          fi
+
+          echo "Android compiler verified."
 
           cmake --build build --config Release --parallel
+
           cmake --install build
 
+          # Locate libdave.
           echo "Searching for libdave.so..."
-          find build -type f -name 'libdave.so' -print
 
           DAVE_LIB="$(find build -type f -name 'libdave.so' | head -1)"
 
           if [[ -z "$DAVE_LIB" ]]; then
             echo "ERROR: libdave.so was not generated"
+            find build -type f -name '*.so'
             exit 1
           fi
 
           PREFIX="$RUNNER_TEMP/dave-prefix"
-          mkdir -p "$PREFIX/lib/pkgconfig" "$PREFIX/include/dave"
+
+          mkdir -p "$PREFIX/lib/pkgconfig"
+          mkdir -p "$PREFIX/include/dave"
 
           cp "$DAVE_LIB" "$PREFIX/lib/libdave.so"
 
-          if [[ -f includes/dave/dave.h ]]; then
-            cp includes/dave/dave.h "$PREFIX/include/dave/dave.h"
-          else
-            echo "ERROR: libdave header not found"
+          # Locate the public header.
+          DAVE_HEADER="$(find . -path './build' -prune -o -type f -path '*/dave/dave.h' -print | head -1)"
+
+          if [[ -z "$DAVE_HEADER" ]]; then
+            echo "ERROR: dave.h was not found"
             exit 1
           fi
 
+          cp "$DAVE_HEADER" "$PREFIX/include/dave/dave.h"
+
+          # Create pkg-config metadata.
           cat > "$PREFIX/lib/pkgconfig/dave.pc" <<EOF
           prefix=$PREFIX
           exec_prefix=\${prefix}
@@ -256,11 +322,13 @@ jobs:
           Cflags: -I\${includedir}
           EOF
 
+          echo "libdave build completed."
+
       # --------------------------------------------------
-      # Verify native library architecture
+      # Verify ARM64 native libraries
       # --------------------------------------------------
 
-      - name: Verify Android libraries
+      - name: Verify Android native libraries
         shell: bash
         run: |
           set -euxo pipefail
@@ -271,16 +339,18 @@ jobs:
             "$RUNNER_TEMP/android-prefix/lib/libopus.so" \
             "$RUNNER_TEMP/dave-prefix/lib/libdave.so"
           do
-            echo "Checking $LIB"
-            "$LLVM_READELF" -h "$LIB" | grep -E 'Class:|Machine:'
+            echo "Checking: $LIB"
+
+            "$LLVM_READELF" -h "$LIB"
+
             "$LLVM_READELF" -h "$LIB" | grep -q 'AArch64'
           done
 
       # --------------------------------------------------
-      # Build Cadence Go binary for Android ARM64
+      # Build Cadence
       # --------------------------------------------------
 
-      - name: Build Cadence
+      - name: Build Cadence for Android ARM64
         shell: bash
         run: |
           set -euxo pipefail
@@ -295,9 +365,11 @@ jobs:
           export CXX="$NDK_BIN/aarch64-linux-android${ANDROID_API}-clang++"
 
           export PKG_CONFIG_ALLOW_CROSS=1
+
           export PKG_CONFIG_PATH="$RUNNER_TEMP/android-prefix/lib/pkgconfig:$RUNNER_TEMP/dave-prefix/lib/pkgconfig"
 
           export CGO_CFLAGS="-I$RUNNER_TEMP/android-prefix/include -I$RUNNER_TEMP/dave-prefix/include"
+
           export CGO_LDFLAGS="-L$RUNNER_TEMP/android-prefix/lib -L$RUNNER_TEMP/dave-prefix/lib"
 
           go build \
@@ -308,8 +380,10 @@ jobs:
 
           test -f cadence
 
+          file cadence
+
       # --------------------------------------------------
-      # Package Android ARM64 build
+      # Package release
       # --------------------------------------------------
 
       - name: Package Android ARM64 build
@@ -321,17 +395,40 @@ jobs:
 
           cp cadence release/
 
-          cp "$RUNNER_TEMP/android-prefix/lib/libopus.so" release/lib/
-          cp "$RUNNER_TEMP/dave-prefix/lib/libdave.so" release/lib/
+          cp "$RUNNER_TEMP/android-prefix/lib/libopus.so" \
+            release/lib/
+
+          cp "$RUNNER_TEMP/dave-prefix/lib/libdave.so" \
+            release/lib/
 
           cp "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" \
             release/lib/
 
           cp README.md release/ || true
 
+          cat > release/README-ANDROID.txt <<'EOF'
+          Cadence Android ARM64 build
+
+          Architecture: ARM64 / arm64-v8a
+          Android minimum API: 24
+
+          Files:
+          cadence                  - Cadence executable
+          lib/libopus.so           - Opus native library
+          lib/libdave.so           - Discord DAVE native library
+          lib/libc++_shared.so     - Android C++ runtime
+
+          Run Cadence from an Android ARM64 environment
+          with the shared libraries available in the library path.
+          EOF
+
           tar -czf cadence-android-arm64.tar.gz -C release .
 
           ls -lh cadence-android-arm64.tar.gz
+
+      # --------------------------------------------------
+      # Upload artifact
+      # --------------------------------------------------
 
       - name: Upload Android ARM64 artifact
         uses: actions/upload-artifact@v4
