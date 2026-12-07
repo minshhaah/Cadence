@@ -415,6 +415,10 @@ jobs:
 
           export CGO_LDFLAGS="-L$RUNNER_TEMP/android-prefix/lib -L$RUNNER_TEMP/dave-prefix/lib -L$NDK_SYSROOT_LIB"
 
+          go list -f 'CgoFiles={{printf "%q" .CgoFiles}}' ./cmd/cadence
+          go list -f 'CFiles={{printf "%q" .CFiles}}' ./cmd/cadence
+          go list -f 'IgnoredOtherFiles={{printf "%q" .IgnoredOtherFiles}}' ./cmd/cadence
+
           go build \
             -v \
             -tags "native,nolibopusfile" \
@@ -432,13 +436,14 @@ jobs:
           import sys
 
           with open("cadence", "rb") as f:
-              data = f.read()
+              data = bytearray(f.read())
 
           endian = "<" if data[5] == 1 else ">"
           phoff, = struct.unpack_from(endian + "Q", data, 32)
           phentsize, phnum = struct.unpack_from(endian + "HH", data, 54)
 
           found = False
+          patched = False
           for i in range(phnum):
               off = phoff + i * phentsize
               p_type, _flags, p_offset, p_vaddr, _paddr, p_filesz, p_memsz, p_align = struct.unpack_from(
@@ -446,15 +451,19 @@ jobs:
               )
               if p_type == 7:
                   found = True
+                  if p_align < 64:
+                      if p_vaddr % 64 or p_offset % 64:
+                          sys.exit(
+                              f"ERROR: cannot realign PT_TLS: vaddr={p_vaddr:#x} "
+                              f"offset={p_offset:#x} are not 64-byte aligned"
+                          )
+                      struct.pack_into(endian + "Q", data, off + 48, 64)
+                      p_align = 64
+                      patched = True
                   print(
                       f"PT_TLS offset={p_offset:#x} vaddr={p_vaddr:#x} "
                       f"filesz={p_filesz} memsz={p_memsz} align={p_align}"
                   )
-                  if p_align < 64:
-                      sys.exit(
-                          f"ERROR: PT_TLS alignment {p_align} < 64 "
-                          "(required by arm64 Bionic)"
-                      )
                   if p_vaddr % p_align:
                       sys.exit(
                           f"ERROR: PT_TLS vaddr {p_vaddr:#x} is not "
@@ -463,6 +472,11 @@ jobs:
 
           if not found:
               sys.exit("ERROR: executable has no PT_TLS segment")
+
+          if patched:
+              with open("cadence", "wb") as f:
+                  f.write(data)
+              print("patched PT_TLS alignment to 64")
 
           print("TLS segment alignment OK")
           PY
