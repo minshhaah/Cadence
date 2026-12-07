@@ -258,25 +258,34 @@ jobs:
 
           echo "Checking CMake compiler configuration..."
 
-          grep -E '^(CMAKE_SYSTEM_NAME|CMAKE_ANDROID_ARCH_ABI|CMAKE_CXX_COMPILER):' \
-            build/CMakeCache.txt || true
+          SYSTEM_FILE="$(find build/CMakeFiles -maxdepth 2 -name CMakeSystem.cmake | head -1)"
+          CXX_FILE="$(find build/CMakeFiles -maxdepth 2 -name CMakeCXXCompiler.cmake | head -1)"
 
-          # Verify Android target.
-          if ! grep -q '^CMAKE_SYSTEM_NAME:.*Android' build/CMakeCache.txt; then
+          if [[ -z "$SYSTEM_FILE" || -z "$CXX_FILE" ]]; then
+            echo "ERROR: CMake configuration files were not generated"
+            find build -maxdepth 3 \( -name 'CMake*Compiler.cmake' -o -name CMakeSystem.cmake \)
+            exit 1
+          fi
+
+          echo "--- $SYSTEM_FILE ---"
+          cat "$SYSTEM_FILE"
+
+          echo "--- C++ compiler ---"
+          grep -E 'set\(CMAKE_CXX_COMPILER' "$CXX_FILE" || true
+
+          # CMake does not cache CMAKE_SYSTEM_NAME; it is written to
+          # CMakeFiles/<version>/CMakeSystem.cmake.
+          if ! grep -q 'set(CMAKE_SYSTEM_NAME "Android")' "$SYSTEM_FILE"; then
             echo "ERROR: CMake system is not Android"
             exit 1
           fi
 
-          if ! grep -q '^CMAKE_ANDROID_ARCH_ABI:.*arm64-v8a' build/CMakeCache.txt; then
-            echo "ERROR: CMake ABI is not arm64-v8a"
+          if ! grep -q 'set(CMAKE_SYSTEM_PROCESSOR "aarch64")' "$SYSTEM_FILE"; then
+            echo "ERROR: CMake target processor is not aarch64"
             exit 1
           fi
 
-          CXX_COMPILER="$(grep '^CMAKE_CXX_COMPILER:' build/CMakeCache.txt | head -1 | cut -d= -f2-)"
-
-          echo "Selected C++ compiler: $CXX_COMPILER"
-
-          if [[ "$CXX_COMPILER" != *"/ndk/"* ]]; then
+          if ! grep -q '/ndk/' "$CXX_FILE"; then
             echo "ERROR: Android NDK compiler was not selected"
             exit 1
           fi
