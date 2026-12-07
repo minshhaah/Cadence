@@ -219,6 +219,29 @@ jobs:
 
           unset CC CXX
 
+          # libdave v1.1.0 references JNIEnv on Android but does not include
+          # <jni.h>; this was fixed upstream after the v1.1.0 tag.
+          python3 - <<'PY'
+          from pathlib import Path
+
+          header = Path("includes/dave/dave_interfaces.h")
+          text = header.read_text()
+
+          if "#include <jni.h>" not in text:
+              marker = "#include <dave/version.h>\n"
+              include = (
+                  "#if defined(__ANDROID__)\n"
+                  "// KeyPairContextType below is JNIEnv* on Android\n"
+                  "#include <jni.h>\n"
+                  "#endif\n"
+              )
+              text = text.replace(marker, marker + "\n" + include, 1)
+              header.write_text(text)
+              print("patched dave_interfaces.h for Android JNIEnv")
+          else:
+              print("dave_interfaces.h already includes <jni.h>")
+          PY
+
           # Remove cached host compiler configuration.
           rm -rf build
 
