@@ -183,35 +183,21 @@ jobs:
         run: |
           set -euxo pipefail
 
+          VCPKG_DIR="$PWD/vcpkg"
+          test -x "$VCPKG_DIR/vcpkg"
+
           mkdir -p "$RUNNER_TEMP/vcpkg-triplets"
 
-          # Android NDK chainload wrapper.
-          cat > "$RUNNER_TEMP/android-chainload.cmake" <<'EOF'
-          set(CMAKE_SYSTEM_NAME Android)
-          set(CMAKE_SYSTEM_VERSION 24)
-          set(CMAKE_ANDROID_ARCH_ABI arm64-v8a)
+          # Reuse vcpkg's own arm64-android triplet so every port is built
+          # with scripts/toolchains/android.cmake. Only pin the API level.
+          cat > "$RUNNER_TEMP/vcpkg-triplets/arm64-android.cmake" <<EOF
+          include("${VCPKG_DIR}/triplets/arm64-android.cmake")
 
-          include("$ENV{ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake")
-          EOF
-
-          # Custom vcpkg Android triplet.
-          cat > "$RUNNER_TEMP/vcpkg-triplets/arm64-android.cmake" <<'EOF'
-          set(VCPKG_TARGET_ARCHITECTURE arm64)
-
-          set(VCPKG_CRT_LINKAGE dynamic)
-          set(VCPKG_LIBRARY_LINKAGE static)
-
-          set(VCPKG_CMAKE_SYSTEM_NAME Android)
-          set(VCPKG_CMAKE_SYSTEM_VERSION 24)
-
-          set(
-            VCPKG_CHAINLOAD_TOOLCHAIN_FILE
-            "$ENV{RUNNER_TEMP}/android-chainload.cmake"
-          )
+          set(VCPKG_CMAKE_SYSTEM_VERSION ${ANDROID_API})
           EOF
 
           {
-            echo "VCPKG_ROOT=$PWD/vcpkg"
+            echo "VCPKG_ROOT=$VCPKG_DIR"
             echo "VCPKG_OVERLAY_TRIPLETS=$RUNNER_TEMP/vcpkg-triplets"
             echo "VCPKG_DEFAULT_TRIPLET=arm64-android"
             echo "VCPKG_HOST_TRIPLET=x64-linux"
@@ -236,18 +222,37 @@ jobs:
 
           echo "Configuring libdave for Android ARM64..."
 
-          cmake -S . -B build \
+          NDK_TOOLCHAIN="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake"
+          test -f "$NDK_TOOLCHAIN"
+
+          # vcpkg only chainloads the Android toolchain for ports through the
+          # triplet; the top-level project needs it passed explicitly.
+          if ! cmake -S . -B build \
             -DCMAKE_BUILD_TYPE=Release \
             -DVCPKG_MANIFEST_DIR=vcpkg-alts/boringssl \
             -DCMAKE_TOOLCHAIN_FILE="$PWD/vcpkg/scripts/buildsystems/vcpkg.cmake" \
+            -DVCPKG_CHAINLOAD_TOOLCHAIN_FILE="$NDK_TOOLCHAIN" \
             -DVCPKG_TARGET_TRIPLET=arm64-android \
             -DVCPKG_HOST_TRIPLET=x64-linux \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM="android-${ANDROID_API}" \
+            -DANDROID_STL=c++_shared \
             -DBUILD_SHARED_LIBS=ON \
             -DENABLE_SANITIZERS=OFF \
             -DPERSISTENT_KEYS=OFF \
             -DTESTING=OFF \
             -DCMAKE_INSTALL_PREFIX="$PWD/build/install" \
             -DINSTALL_VCPKG_LICENSES=OFF
+          then
+            echo "ERROR: libdave configure failed"
+            for log in build/vcpkg-manifest-install.log build/CMakeFiles/CMakeConfigureLog.yaml; do
+              if [[ -f "$log" ]]; then
+                echo "----- $log -----"
+                tail -n 200 "$log"
+              fi
+            done
+            exit 1
+          fi
 
           echo "Checking CMake compiler configuration..."
 
@@ -306,6 +311,9 @@ jobs:
             exit 1
           fi
 
+          # golibdave includes "dave.h" directly, so expose it at the include
+          # root as well as under the upstream dave/ prefix.
+          cp "$DAVE_HEADER" "$PREFIX/include/dave.h"
           cp "$DAVE_HEADER" "$PREFIX/include/dave/dave.h"
 
           # Create pkg-config metadata.
@@ -356,6 +364,7 @@ jobs:
           set -euxo pipefail
 
           NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          NDK_SYSROOT_LIB="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android"
 
           export GOOS=android
           export GOARCH=arm64
@@ -370,7 +379,7 @@ jobs:
 
           export CGO_CFLAGS="-I$RUNNER_TEMP/android-prefix/include -I$RUNNER_TEMP/dave-prefix/include"
 
-          export CGO_LDFLAGS="-L$RUNNER_TEMP/android-prefix/lib -L$RUNNER_TEMP/dave-prefix/lib"
+          export CGO_LDFLAGS="-L$RUNNER_TEMP/android-prefix/lib -L$RUNNER_TEMP/dave-prefix/lib -L$NDK_SYSROOT_LIB"
 
           go build \
             -v \
@@ -395,10 +404,10 @@ jobs:
 
           cp cadence release/
 
-          cp "$RUNNER_TEMP/android-prefix/lib/libopus.so" \
+          cp -a "$RUNNER_TEMP"/android-prefix/lib/libopus.so* \
             release/lib/
 
-          cp "$RUNNER_TEMP/dave-prefix/lib/libdave.so" \
+          cp -a "$RUNNER_TEMP"/dave-prefix/lib/libdave.so* \
             release/lib/
 
           cp "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" \
@@ -414,7 +423,7 @@ jobs:
 
           Files:
           cadence                  - Cadence executable
-          lib/libopus.so           - Opus native library
+          lib/libopus.so*          - Opus native library
           lib/libdave.so           - Discord DAVE native library
           lib/libc++_shared.so     - Android C++ runtime
 
